@@ -1,0 +1,10 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(Get-ChildItem -Path \"C:\\\\Coding\\\\StudyTracker\\\\study-tracker\" -Force)",
+      "Bash(Select-Object Name, PSIsContainer)",
+      "Bash(Sort-Object Name)",
+      "Bash(npx tailwindcss *)"
+    ]
+  }
+}
