@@ -44,6 +44,14 @@ function getStatus(session, completionsMap) {
   return 'not_started'
 }
 
+// Returns the relevant completion for a session: dated completion for completed
+// sessions, draft (null completed_date) for ongoing ones.
+function getCompletion(session, status, completionsMap) {
+  if (status === 'completed') return completionsMap[`${session.lesson_id}_${session.scheduled_date}`] ?? null
+  if (status === 'ongoing')   return completionsMap[`${session.lesson_id}_draft`] ?? null
+  return null
+}
+
 // ─── Overview ─────────────────────────────────────────────────────────────────
 
 export default function Overview() {
@@ -53,12 +61,16 @@ export default function Overview() {
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState(null)
 
+  // Detail panel
+  const [detailTarget, setDetailTarget] = useState(null) // { session, lesson, completion, status }
+
+  // Modals spawned from the detail panel
   const [rescheduleTarget, setRescheduleTarget] = useState(null)
   const [newSessionDate, setNewSessionDate] = useState(null)
 
   const weekEnd = addDays(weekStart, 6)
   const startStr = toDateStr(weekStart)
-  const endStr = toDateStr(weekEnd)
+  const endStr   = toDateStr(weekEnd)
 
   const fetchData = useCallback(async () => {
     setLoading(true)
@@ -77,17 +89,29 @@ export default function Overview() {
       setSessions(fetched)
 
       const lessonIds = [...new Set(fetched.map(s => s.lesson_id))]
-      const dates = [...new Set(fetched.map(s => s.scheduled_date))]
-      const compMap = {}
-      if (lessonIds.length > 0 && dates.length > 0) {
+      const dates     = [...new Set(fetched.map(s => s.scheduled_date))]
+      const compMap   = {}
+
+      if (lessonIds.length > 0) {
+        // Fetch both dated completions (for completed sessions) and null-date
+        // drafts (for ongoing sessions that have notes saved mid-session).
+        const orFilter = dates.length > 0
+          ? `completed_date.in.(${dates.join(',')}),completed_date.is.null`
+          : 'completed_date.is.null'
+
         const { data: compData, error: ce } = await supabase
           .from('completions')
           .select('*')
           .in('lesson_id', lessonIds)
-          .in('completed_date', dates)
+          .or(orFilter)
         if (ce) throw ce
+
         ;(compData ?? []).forEach(c => {
-          compMap[`${c.lesson_id}_${c.completed_date}`] = c
+          if (c.completed_date) {
+            compMap[`${c.lesson_id}_${c.completed_date}`] = c
+          } else {
+            compMap[`${c.lesson_id}_draft`] = c
+          }
         })
       }
       setCompletions(compMap)
@@ -101,10 +125,7 @@ export default function Overview() {
   useEffect(() => { fetchData() }, [fetchData])
 
   const byDate = {}
-  sessions.forEach(s => {
-    ;(byDate[s.scheduled_date] ??= []).push(s)
-  })
-
+  sessions.forEach(s => { ;(byDate[s.scheduled_date] ??= []).push(s) })
   const days = Array.from({ length: 7 }, (_, i) => addDays(weekStart, i))
 
   const weekLabel = (() => {
@@ -112,6 +133,12 @@ export default function Overview() {
     const e = weekEnd.toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric' })
     return `${s} – ${e}`
   })()
+
+  function openDetail(session) {
+    const status     = getStatus(session, completions)
+    const completion = getCompletion(session, status, completions)
+    setDetailTarget({ session, lesson: session.lesson, completion, status })
+  }
 
   if (loading) return (
     <div className="flex items-center justify-center min-h-[60vh]">
@@ -159,10 +186,10 @@ export default function Overview() {
       {/* Day rows */}
       <div className="space-y-2">
         {days.map(day => {
-          const dateStr = toDateStr(day)
+          const dateStr    = toDateStr(day)
           const daySessions = byDate[dateStr] ?? []
-          const isToday = dateStr === todayStr()
-          const dayIdx = day.getDay()
+          const isToday    = dateStr === todayStr()
+          const dayIdx     = day.getDay()
 
           return (
             <div
@@ -199,34 +226,28 @@ export default function Overview() {
               ) : (
                 <div className="space-y-1">
                   {daySessions.map(session => {
-                    const status = getStatus(session, completions)
-                    const lesson = session.lesson
+                    const status     = getStatus(session, completions)
+                    const lesson     = session.lesson
                     const badgeColor = SESSION_TYPE_COLORS[lesson?.session_type] ?? 'bg-gray-100 text-gray-700'
-                    const canReschedule = status === 'not_started'
-                    const completion = completions[`${session.lesson_id}_${session.scheduled_date}`]
+                    const completion = getCompletion(session, status, completions)
+                    const hasNotes   = !!completion?.notes
 
                     return (
-                      <div
+                      <button
                         key={session.id}
-                        onClick={canReschedule ? () => setRescheduleTarget({ session, lesson }) : undefined}
-                        className={[
-                          'flex items-center gap-2.5 rounded-xl px-2 py-2 transition-colors',
-                          canReschedule ? 'cursor-pointer hover:bg-gray-50 active:bg-gray-100' : '',
-                        ].join(' ')}
+                        onClick={() => openDetail(session)}
+                        className="w-full flex items-center gap-2.5 rounded-xl px-2 py-2 hover:bg-gray-50 active:bg-gray-100 transition-colors text-left"
                       >
                         <StatusDot status={status} />
 
-                        {/* Type badge */}
                         <span className={`text-xs font-semibold px-2 py-0.5 rounded-full shrink-0 ${badgeColor}`}>
                           {lesson?.session_type?.replace('_', ' ') ?? '—'}
                         </span>
 
-                        {/* Title */}
                         <span className={`text-sm flex-1 min-w-0 truncate ${status === 'completed' ? 'text-gray-400' : 'text-gray-800'}`}>
                           {lesson?.title ?? '—'}
                         </span>
 
-                        {/* Right-side info */}
                         <div className="shrink-0 flex items-center gap-1.5">
                           {status === 'completed' && (
                             <span className="text-xs text-green-600 font-medium">
@@ -240,9 +261,10 @@ export default function Overview() {
                           {status === 'not_started' && session.start_time && (
                             <span className="text-xs text-gray-400">{session.start_time.slice(0, 5)}</span>
                           )}
-                          {canReschedule && <PencilIcon />}
+                          {hasNotes && <NotesIcon />}
+                          <ChevronRightIcon />
                         </div>
-                      </div>
+                      </button>
                     )
                   })}
                 </div>
@@ -252,7 +274,22 @@ export default function Overview() {
         })}
       </div>
 
-      {/* Modals */}
+      {/* Session detail panel */}
+      {detailTarget && (
+        <SessionDetailPanel
+          session={detailTarget.session}
+          lesson={detailTarget.lesson}
+          completion={detailTarget.completion}
+          status={detailTarget.status}
+          onClose={() => setDetailTarget(null)}
+          onReschedule={() => {
+            setRescheduleTarget({ session: detailTarget.session, lesson: detailTarget.lesson })
+            setDetailTarget(null)
+          }}
+        />
+      )}
+
+      {/* Reschedule modal */}
       {rescheduleTarget && (
         <RescheduleModal
           session={rescheduleTarget.session}
@@ -270,6 +307,7 @@ export default function Overview() {
         />
       )}
 
+      {/* Schedule new modal */}
       {newSessionDate && (
         <ScheduleNewModal
           date={newSessionDate}
@@ -285,6 +323,108 @@ export default function Overview() {
         />
       )}
     </div>
+  )
+}
+
+// ─── SessionDetailPanel ───────────────────────────────────────────────────────
+
+function SessionDetailPanel({ session, lesson, completion, status, onClose, onReschedule }) {
+  const badgeColor = SESSION_TYPE_COLORS[lesson?.session_type] ?? 'bg-gray-100 text-gray-700'
+  const typeLabel  = lesson?.session_type?.replace('_', ' ') ?? ''
+
+  const dateLabel = new Date(`${session.scheduled_date}T00:00:00`).toLocaleDateString('en-GB', {
+    weekday: 'long', day: 'numeric', month: 'long', year: 'numeric',
+  })
+
+  const statusLabel = { completed: 'Completed', ongoing: 'In progress', not_started: 'Not started' }[status]
+  const statusColor = { completed: 'text-green-700', ongoing: 'text-yellow-700', not_started: 'text-gray-500' }[status]
+
+  return (
+    <>
+      {/* Backdrop */}
+      <div
+        className="fixed inset-0 bg-black/40 z-40"
+        onClick={onClose}
+      />
+
+      {/* Sheet */}
+      <div className="fixed bottom-0 inset-x-0 z-50 flex flex-col bg-white rounded-t-2xl shadow-2xl max-h-[82vh]"
+        style={{ paddingBottom: 'env(safe-area-inset-bottom)' }}
+      >
+        {/* Drag handle */}
+        <div className="flex justify-center pt-3 pb-1 shrink-0">
+          <div className="w-10 h-1 rounded-full bg-gray-200" />
+        </div>
+
+        {/* Scrollable content */}
+        <div className="overflow-y-auto px-5 pt-3 pb-6">
+
+          {/* Header row */}
+          <div className="flex items-start justify-between gap-3 mb-4">
+            <div className="flex-1 min-w-0">
+              <div className="flex items-center gap-2 flex-wrap mb-1">
+                <span className={`text-xs font-semibold px-2.5 py-0.5 rounded-full ${badgeColor}`}>
+                  {typeLabel}
+                </span>
+                <StatusDot status={status} />
+                <span className={`text-xs font-medium ${statusColor}`}>{statusLabel}</span>
+              </div>
+              <h2 className="text-base font-bold text-gray-900 leading-snug">{lesson?.title}</h2>
+            </div>
+            <button
+              onClick={onClose}
+              className="w-7 h-7 flex items-center justify-center rounded-full hover:bg-gray-100 text-gray-400 hover:text-gray-600 text-xl leading-none transition-colors shrink-0 mt-0.5"
+            >
+              ×
+            </button>
+          </div>
+
+          {/* Meta row */}
+          <div className="flex flex-wrap gap-x-4 gap-y-1 mb-5 text-xs text-gray-500">
+            <span>{dateLabel}</span>
+            {session.start_time && (
+              <span>
+                {status === 'completed' ? 'Started at' : 'Scheduled for'}{' '}
+                <span className="font-medium text-gray-700">{session.start_time.slice(0, 5)}</span>
+              </span>
+            )}
+            {completion?.duration_minutes && (
+              <span>
+                Duration{' '}
+                <span className="font-medium text-gray-700">{completion.duration_minutes} min</span>
+              </span>
+            )}
+          </div>
+
+          {/* Notes */}
+          {completion?.notes ? (
+            <section className="mb-5">
+              <h3 className="text-xs font-semibold text-gray-400 uppercase tracking-wider mb-2">Notes</h3>
+              <div
+                className="rounded-xl border border-gray-200 bg-gray-50 px-4 py-3 text-sm text-gray-700 notes-readonly"
+                dangerouslySetInnerHTML={{ __html: completion.notes }}
+              />
+            </section>
+          ) : status !== 'not_started' ? (
+            <section className="mb-5">
+              <h3 className="text-xs font-semibold text-gray-400 uppercase tracking-wider mb-2">Notes</h3>
+              <p className="text-sm text-gray-400 italic">No notes captured for this session.</p>
+            </section>
+          ) : null}
+
+          {/* Actions */}
+          {status === 'not_started' && (
+            <button
+              onClick={onReschedule}
+              className="w-full py-2.5 rounded-xl border border-gray-300 text-sm text-gray-600 bg-white hover:bg-gray-50 active:bg-gray-100 transition-colors font-medium flex items-center justify-center gap-2"
+            >
+              <PencilIcon />
+              Reschedule
+            </button>
+          )}
+        </div>
+      </div>
+    </>
   )
 }
 
@@ -318,7 +458,7 @@ function RescheduleModal({ session, lesson, onClose, onSave }) {
     }
   }
 
-  const typeLabel = lesson?.session_type?.replace('_', ' ') ?? ''
+  const typeLabel  = lesson?.session_type?.replace('_', ' ') ?? ''
   const badgeColor = SESSION_TYPE_COLORS[lesson?.session_type] ?? 'bg-gray-100 text-gray-700'
 
   return (
@@ -336,7 +476,9 @@ function RescheduleModal({ session, lesson, onClose, onSave }) {
         className="w-full border border-gray-200 rounded-xl px-3 py-2.5 text-sm mb-4 focus:outline-none focus:ring-2 focus:ring-indigo-300"
       />
 
-      <label className="block text-xs font-medium text-gray-500 mb-1">Start time <span className="font-normal text-gray-400">(optional)</span></label>
+      <label className="block text-xs font-medium text-gray-500 mb-1">
+        Start time <span className="font-normal text-gray-400">(optional)</span>
+      </label>
       <input
         type="time"
         value={time}
@@ -368,7 +510,6 @@ function RescheduleModal({ session, lesson, onClose, onSave }) {
 // ─── ScheduleNewModal ─────────────────────────────────────────────────────────
 
 function ScheduleNewModal({ date, onClose, onSave }) {
-  // Parse day-of-week from the date string in local time
   const dayOfWeek = new Date(`${date}T00:00:00`).getDay()
   const [lessons, setLessons] = useState([])
   const [selectedLesson, setSelectedLesson] = useState(null)
@@ -448,7 +589,9 @@ function ScheduleNewModal({ date, onClose, onSave }) {
             </div>
           )}
 
-          <label className="block text-xs font-medium text-gray-500 mb-1">Start time <span className="font-normal text-gray-400">(optional)</span></label>
+          <label className="block text-xs font-medium text-gray-500 mb-1">
+            Start time <span className="font-normal text-gray-400">(optional)</span>
+          </label>
           <input
             type="time"
             value={time}
@@ -505,10 +648,26 @@ function Modal({ title, onClose, children }) {
 
 // ─── Icons ────────────────────────────────────────────────────────────────────
 
+function ChevronRightIcon() {
+  return (
+    <svg className="w-3.5 h-3.5 text-gray-300 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2.5}>
+      <path strokeLinecap="round" strokeLinejoin="round" d="M9 5l7 7-7 7" />
+    </svg>
+  )
+}
+
 function PencilIcon() {
   return (
-    <svg className="w-3.5 h-3.5 text-gray-300" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
+    <svg className="w-3.5 h-3.5 text-gray-400 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
       <path strokeLinecap="round" strokeLinejoin="round" d="M15.232 5.232l3.536 3.536M9 13l6.5-6.5a2 2 0 012.828 2.828L11.828 15.828a4 4 0 01-2.828 1.172H7v-2a4 4 0 011.172-2.828z" />
+    </svg>
+  )
+}
+
+function NotesIcon() {
+  return (
+    <svg className="w-3 h-3 text-gray-400 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
+      <path strokeLinecap="round" strokeLinejoin="round" d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
     </svg>
   )
 }
